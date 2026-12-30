@@ -1,0 +1,13 @@
+name: control test
+on:
+  push:
+    paths: [.github/workflows/control-test.yml]
+permissions: {}
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - run: gh api "repos/$GITHUB_REPOSITORY/commits/fb2da906344e00ec00aef47f18bfb4fc251f9ba6/comments" -f body="Test C: control, nobody is mentioned here" --jq .html_url
+        env:
+          GH_TOKEN: ${{ github.token }}
