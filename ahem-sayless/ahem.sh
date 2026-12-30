@@ -13,6 +13,8 @@ ignore=${AHEM_IGNORE:-}
 dry_run=${AHEM_DRY_RUN:-true}
 limit=${AHEM_LIMIT:-20}
 bot=${AHEM_BOT:-github-actions[bot]}
+record_in=${AHEM_RECORD_IN:-comments}
+log_branch=${AHEM_LOG_BRANCH:-ahem-sayless}
 repo=${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to OWNER/REPO}
 marker='<!-- ahem-sayless:v1 -->'
 
@@ -20,6 +22,8 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'ahem-sayless: %s\n' "$*" >&2; exit 2; }
 
 case $dry_run in true | false) ;; *) fail "dry-run must be true or false, not '$dry_run'" ;; esac
+case $record_in in comments | commits) ;; *) fail "record-in must be comments or commits, not '$record_in'" ;; esac
+git check-ref-format "refs/heads/$log_branch" || fail "not a branch name: $log_branch"
 case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esac
 [ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (actions/checkout with fetch-depth: 0)'
 
@@ -124,11 +128,11 @@ say "asked: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothi
 # The trailers say who was asked and how; the comment only says who was really addressed.
 gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
   | select(.user.login == "'"$bot"'" and (.body | startswith("'"$marker"'")))
-  | [(.id | tostring), .commit_id, (.reactions["+1"] | tostring), ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
+  | [(.id | tostring), .commit_id, (.reactions["+1"] | tostring), .html_url, ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
   | join(" ")' > "$tmp/asked"
 
-: > "$tmp/status"
-while read -r id sha thumbs addressed; do
+: > "$tmp/status"; : > "$tmp/now"
+while read -r id sha thumbs url addressed; do
   git cat-file -e "$sha^{commit}" 2>/dev/null || continue
   classify "$sha"
   : > "$tmp/thumbs"
@@ -149,6 +153,7 @@ while read -r id sha thumbs addressed; do
         ack:) state=open ;; ack:*) state=acknowledged ;; fyi:) state=informed ;; fyi:*) state=seen ;;
       esac
       printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
+      say "$state $name $sha ${when:--} $url" >> "$tmp/now"
     done < "$tmp/people"
   done
 done < "$tmp/asked"
@@ -166,4 +171,52 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       say
     done
   } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+# --- The record: every change becomes an empty commit on a branch of its own, and nothing is ever rewritten. ---
+[ "$record_in" = commits ] || exit 0
+log=refs/ahem/log
+git update-ref -d "$log" 2>/dev/null || true
+rc=0; git ls-remote --exit-code origin "refs/heads/$log_branch" >/dev/null || rc=$?
+case $rc in
+  0) git fetch -q origin "+refs/heads/$log_branch:$log"
+    # A branch with files isn't ours, for example main after a typo in log-branch.
+    [ -z "$(git ls-tree "$log")" ] || fail "the branch $log_branch holds files, so it isn't a record; choose another log-branch" ;;
+  2) say "no record on $log_branch yet, starting one" ;;
+  *) fail "can't read $log_branch from origin" ;;
+esac
+
+# The last known state per person and commit.
+: > "$tmp/last"
+if git rev-parse -q --verify "$log" >/dev/null; then
+  git log --reverse --format='%(trailers:key=Ahem-State,valueonly,separator=) %(trailers:key=Ahem-Person,valueonly,separator=) %(trailers:key=Ahem-Commit,valueonly,separator=)' "$log" > "$tmp/last"
+fi
+
+export GIT_AUTHOR_NAME="$bot" GIT_COMMITTER_NAME="$bot"
+export GIT_AUTHOR_EMAIL="${AHEM_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+empty=$(git mktree < /dev/null)
+new=0
+while read -r state name sha when url; do
+  last=$(awk -v n="$name" -v c="$sha" 'tolower($2) == tolower(n) && $3 == c { s = $1 } END { print s }' "$tmp/last")
+  case $last:$state in
+    acknowledged:open | seen:informed) state=withdrawn ;;
+    withdrawn:open | withdrawn:informed) continue ;;
+  esac
+  [ "$last" != "$state" ] || continue
+  parent=$(git rev-parse -q --verify "$log" || true)
+  # No @: the record must not look like a request.
+  commit=$({
+    say "$state: $name $(git rev-parse --short "$sha")"; say
+    say "Ahem-State: $state"; say "Ahem-Person: $name"; say "Ahem-Commit: $sha"
+    [ "$when" = - ] || say "Ahem-When: $when"
+    say "Ahem-Source: $url"
+  } | git commit-tree "$empty" ${parent:+-p "$parent"})
+  git update-ref "$log" "$commit"
+  new=$((new + 1)); say "record: $state $name $(git rev-parse --short "$sha")"
+done < "$tmp/now"
+
+if [ "$new" -eq 0 ]; then say 'record: nothing new'
+elif [ "$dry_run" = true ]; then say "record: $new new entries (dry run, not pushed)"
+else git push -q origin "$log:refs/heads/$log_branch"; say "record: $new new entries on $log_branch"
 fi

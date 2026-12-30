@@ -8,6 +8,8 @@ inputs:
   mention: { description: Trailer keys that only inform., default: "*" }
   ignore: { description: Trailer keys to leave alone., default: "" }
   limit: { description: Most comments per run., default: "20" }
+  record-in: { description: "comments (nothing extra) or commits (also a branch with one empty commit per change).", default: comments }
+  log-branch: { description: The branch for record-in commits., default: ahem-sayless }
   dry-run: { description: Print the comments instead of posting them., default: "false" }
   token: { description: Needs contents write., default: "${{ github.token }}" }
 runs:
@@ -23,6 +25,8 @@ runs:
         AHEM_MENTION: ${{ inputs.mention }}
         AHEM_IGNORE: ${{ inputs.ignore }}
         AHEM_LIMIT: ${{ inputs.limit }}
+        AHEM_RECORD_IN: ${{ inputs.record-in }}
+        AHEM_LOG_BRANCH: ${{ inputs.log-branch }}
         AHEM_DRY_RUN: ${{ inputs.dry-run }}
         AHEM_SCRIPT: ${{ github.action_path }}/ahem.sh
       run: sh "$AHEM_SCRIPT"

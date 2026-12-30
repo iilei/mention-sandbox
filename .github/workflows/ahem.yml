@@ -14,4 +14,4 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - uses: ./ahem-sayless
-        with: { only: "5cf20c7bf7405e65c175c044e1cb68a8a88a3eb8" }
+        with: { only: "5cf20c7bf7405e65c175c044e1cb68a8a88a3eb8", record-in: commits }
