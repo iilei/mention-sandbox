@@ -16,7 +16,3 @@ jobs:
       - uses: ./ahem-sayless
         with:
           only: "5cf20c7bf7405e65c175c044e1cb68a8a88a3eb8"
-          flows: |
-            Sec-Ack-Request: record
-            Notify: mention
-            *: ignore

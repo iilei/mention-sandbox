@@ -6,10 +6,11 @@ inputs:
   only: { description: Look at this one commit only., default: "" }
   flows:
     description: |
-      What each trailer key does, one "Key: flow" per line. Flows: mention, ask, record, ignore. * is allowed in
-      keys, the first match wins, and these defaults follow your lines:
-      *-Ack-Request: ask / *-Ack-By: ignore / *: mention
-    default: ""
+      What each trailer key does, one "Key: flow" per line. mention tells the person; record also asks for a thumbs
+      up and keeps the answer on the log branch. Other keys are left alone.
+    default: |
+      Notify: mention
+      Sec-Ack-Request: record
   limit: { description: Most comments per run., default: "20" }
   log-branch: { description: The branch that the record flow writes to., default: ahem-sayless }
   dry-run: { description: Print the comments instead of posting them., default: "false" }

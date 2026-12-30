@@ -25,25 +25,20 @@ case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esa
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# The map from trailer keys to flows, one "Key: flow" per line, * allowed in the key. The first match wins, and
-# the defaults come last, so "*: ignore" switches them off.
-#   mention  tell the person            ask     ask for a thumbs up and show who still has to answer
-#   ignore   do nothing                 record  like ask, and keep the answer on the log branch
-defaults='*-Ack-Request: ask
-*-Ack-By: ignore
-*: mention'
-printf '%s\n%s\n' "${AHEM_FLOWS:-}" "$defaults" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$tmp/lines"
-bad=$(grep -vE '^[A-Za-z0-9*-]+:[[:space:]]*(mention|ask|record|ignore)$' "$tmp/lines" || true)
-[ -z "$bad" ] || fail "flows: expected \"Key: mention|ask|record|ignore\", got: $bad"
+# The map from trailer keys to flows, one "Key: flow" per line. Keys that aren't in it are left alone.
+#   mention  tell the person
+#   record   ask the person for a thumbs up and keep the answer on the log branch
+defaults='Notify: mention
+Sec-Ack-Request: record'
+printf '%s\n' "${AHEM_FLOWS:-$defaults}" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$tmp/lines"
+[ -s "$tmp/lines" ] || fail 'flows is empty'
+bad=$(grep -vE '^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*(mention|record)$' "$tmp/lines" || true)
+[ -z "$bad" ] || fail "flows: expected \"Key: mention\" or \"Key: record\", got: $bad"
 sed -E 's/:[[:space:]]*/ /' "$tmp/lines" | tr '[:upper:]' '[:lower:]' > "$tmp/flows"
+twice=$(cut -d' ' -f1 "$tmp/flows" | sort | uniq -d | paste -sd ' ' -)
+[ -z "$twice" ] || fail "flows: listed twice: $twice"
 
-flow_of() {
-  _key=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
-  while read -r _p _f; do
-    # shellcheck disable=SC2254 # the pattern is meant to be one
-    case $_key in $_p) say "$_f"; return ;; esac
-  done < "$tmp/flows"
-}
+flow_of() { awk -v k="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')" '$1 == k { print $2 }' "$tmp/flows"; }
 
 # Prints "KEY NAME" for every whole line "Key: @name" (also "@a, @b"). Unlike git's own parser this also finds
 # trailers in the middle of a message, where squash merges leave them.
@@ -55,15 +50,14 @@ trailers() {
     done
 }
 
-# Sorts the people named in a commit: $tmp/fyi (mention), $tmp/ack (ask or record) and $tmp/rec (record).
+# Sorts the people named in a commit into $tmp/fyi (mention) and $tmp/ack (record).
 classify() {
-  : > "$tmp/ack"; : > "$tmp/fyi"; : > "$tmp/rec"
+  : > "$tmp/ack"; : > "$tmp/fyi"
   trailers "$1" > "$tmp/trailers"
   while read -r k name; do
     case $(flow_of "$k") in
       mention) say "$name" >> "$tmp/fyi" ;;
-      ask) say "$name" >> "$tmp/ack" ;;
-      record) say "$name" >> "$tmp/ack"; say "$name" >> "$tmp/rec" ;;
+      record) say "$name" >> "$tmp/ack" ;;
     esac
   done < "$tmp/trailers"
 }
@@ -156,7 +150,7 @@ while read -r id sha thumbs url addressed; do
     when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
     state=open; [ -z "$when" ] || state=acknowledged
     printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
-    if grep -qixF "$name" "$tmp/rec"; then say "$state $name $sha ${when:--} $url" >> "$tmp/now"; fi
+    say "$state $name $sha ${when:--} $url" >> "$tmp/now"
   done < "$tmp/people"
 done < "$tmp/asked"
 
