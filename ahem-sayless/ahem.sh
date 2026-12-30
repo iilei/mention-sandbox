@@ -58,8 +58,8 @@ lines "${AHEM_REACTIONS:-👍: acknowledged
 👎: declined}" > "$tmp/lines"
 [ -s "$tmp/lines" ] || fail 'reactions is empty'
 while read -r sign meaning rest; do
-  sign_in=$sign; sign=$(plain "$sign")
-  [ -n "$sign" ] || fail "reactions: $sign_in isn't available on both GitHub and GitLab; choose from $(printf '%s\n' "$common" | cut -d' ' -f3 | paste -sd ' ' -)"
+  sign=$(plain "$sign")
+  [ -n "$sign" ] || continue
   [ -z "$rest" ] || meaning="$meaning $rest"
   case $meaning in
     open) fail 'reactions: open is what ahem-sayless itself calls a request without a reaction' ;;
@@ -68,6 +68,7 @@ while read -r sign meaning rest; do
   say "$sign $meaning $(emoji "$sign")"
 done < "$tmp/lines" > "$tmp/reactions" || exit 2
 once reactions "$tmp/reactions"
+[ -s "$tmp/reactions" ] || fail 'reactions: none of these exist on both GitHub and GitLab'
 
 asks() { awk -v k="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')" '$1 == k { print $2 }' "$tmp/keys"; }
 
