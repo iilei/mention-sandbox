@@ -1,8 +1,10 @@
 name: ahem-sayless
 on:
+  workflow_dispatch:
   push:
     paths: [.github/workflows/ahem.yml]
 permissions: {}
+concurrency: ahem-sayless
 jobs:
   ahem:
     runs-on: ubuntu-latest
@@ -11,12 +13,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: T4, for real
-        uses: ./ahem-sayless
-        with: { only: "1aa4efaa5df364a1992c3797a400744d0fed86dc" }
-      - name: T4 again, must stay silent
-        uses: ./ahem-sayless
-        with: { only: "1aa4efaa5df364a1992c3797a400744d0fed86dc" }
-      - name: Everything, as a dry run
-        uses: ./ahem-sayless
-        with: { dry-run: "true" }
+      - uses: ./ahem-sayless
+        with: { only: "5cf20c7bf7405e65c175c044e1cb68a8a88a3eb8" }

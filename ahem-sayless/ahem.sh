@@ -48,6 +48,18 @@ trailers() {
     done
 }
 
+# Sorts the people named in a commit into $tmp/ack (asked for a thumbs up) and $tmp/fyi (only informed).
+classify() {
+  : > "$tmp/ack"; : > "$tmp/fyi"
+  trailers "$1" > "$tmp/trailers"
+  while read -r k name; do
+    if matches "$k" "$ignore" || matches "$k" '*-Ack-By'; then continue
+    elif matches "$k" "$ack"; then say "$name" >> "$tmp/ack"
+    elif matches "$k" "$mention"; then say "$name" >> "$tmp/fyi"
+    fi
+  done < "$tmp/trailers"
+}
+
 names() { sort -fu "$1" | sed 's/^/@/' | paste -sd ' ' - | sed 's/ /, /g'; }
 
 if [ -n "$only" ]; then
@@ -68,13 +80,7 @@ while read -r sha; do
   if grep -qx "$key" "$tmp/seen"; then say "$short skipped: copy of an earlier commit"; continue; fi
   say "$key" >> "$tmp/seen"
 
-  : > "$tmp/ack"; : > "$tmp/fyi"
-  while read -r k name; do
-    if matches "$k" "$ignore" || matches "$k" '*-Ack-By'; then continue
-    elif matches "$k" "$ack"; then say "$name" >> "$tmp/ack"
-    elif matches "$k" "$mention"; then say "$name" >> "$tmp/fyi"
-    fi
-  done < "$tmp/trailers"
+  classify "$sha"
   [ -s "$tmp/ack" ] || [ -s "$tmp/fyi" ] || continue
 
   gh api --paginate "repos/$repo/commits/$sha/comments" --jq '.[] | select(.user.login == "'"$bot"'") | .body' > "$tmp/comments" < /dev/null
@@ -112,4 +118,52 @@ while read -r sha; do
     say "$short commented: $url"
   fi
 done < "$tmp/shas"
-say "done: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothing posted)' || true)"
+say "asked: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothing posted)' || true)"
+
+# --- What came back: one line per person and commit, read from the thumbs up on our own comments. ---
+# The trailers say who was asked and how; the comment only says who was really addressed.
+gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
+  | select(.user.login == "'"$bot"'" and (.body | startswith("'"$marker"'")))
+  | [(.id | tostring), .commit_id, (.reactions["+1"] | tostring), ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
+  | join(" ")' > "$tmp/asked"
+
+: > "$tmp/status"
+while read -r id sha thumbs addressed; do
+  git cat-file -e "$sha^{commit}" 2>/dev/null || continue
+  classify "$sha"
+  : > "$tmp/thumbs"
+  if [ "$thumbs" -gt 0 ]; then
+    gh api --paginate "repos/$repo/comments/$id/reactions?content=%2B1&per_page=100" \
+      --jq '.[] | .user.login + " " + .created_at' > "$tmp/thumbs" < /dev/null
+  fi
+  title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
+  for kind in ack fyi; do
+    sort -fu "$tmp/$kind" > "$tmp/people"
+    while read -r name; do
+      # Only the named person's thumb counts, and only if the comment addressed them.
+      case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
+        *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
+      esac
+      when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
+      case $kind:$when in
+        ack:) state=open ;; ack:*) state=acknowledged ;; fyi:) state=informed ;; fyi:*) state=seen ;;
+      esac
+      printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
+    done < "$tmp/people"
+  done
+done < "$tmp/asked"
+
+say; say 'status:'
+if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'nobody has been asked yet'; fi
+if [ -n "${AHEM_STATUS_FILE:-}" ]; then sort "$tmp/status" > "$AHEM_STATUS_FILE"; fi
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    for state in open acknowledged seen informed; do
+      grep -q "^$state	" "$tmp/status" || continue
+      say "### $state"; say
+      # No @ here: a summary shouldn't look like another request.
+      awk -F'\t' -v s="$state" '$1 == s { print "- `" $5 "` (" $3 "), " $2 ($4 == "-" ? "" : ", " $4) }' "$tmp/status"
+      say
+    done
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
