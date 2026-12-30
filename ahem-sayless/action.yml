@@ -4,12 +4,14 @@ inputs:
   ref: { description: Branch or commit to scan., default: HEAD }
   lookback: { description: How far back to look., default: 7 days }
   only: { description: Look at this one commit only., default: "" }
-  ack: { description: "Trailer keys that ask for a thumbs up (space-separated, * allowed).", default: "*-Ack-Request" }
-  mention: { description: Trailer keys that only inform., default: "*" }
-  ignore: { description: Trailer keys to leave alone., default: "" }
+  flows:
+    description: |
+      What each trailer key does, one "Key: flow" per line. Flows: mention, ask, record, ignore. * is allowed in
+      keys, the first match wins, and these defaults follow your lines:
+      *-Ack-Request: ask / *-Ack-By: ignore / *: mention
+    default: ""
   limit: { description: Most comments per run., default: "20" }
-  record-in: { description: "comments (nothing extra) or commits (also a branch with one empty commit per change).", default: comments }
-  log-branch: { description: The branch for record-in commits., default: ahem-sayless }
+  log-branch: { description: The branch that the record flow writes to., default: ahem-sayless }
   dry-run: { description: Print the comments instead of posting them., default: "false" }
   token: { description: Needs contents write., default: "${{ github.token }}" }
 runs:
@@ -21,11 +23,8 @@ runs:
         AHEM_REF: ${{ inputs.ref }}
         AHEM_LOOKBACK: ${{ inputs.lookback }}
         AHEM_ONLY: ${{ inputs.only }}
-        AHEM_ACK: ${{ inputs.ack }}
-        AHEM_MENTION: ${{ inputs.mention }}
-        AHEM_IGNORE: ${{ inputs.ignore }}
+        AHEM_FLOWS: ${{ inputs.flows }}
         AHEM_LIMIT: ${{ inputs.limit }}
-        AHEM_RECORD_IN: ${{ inputs.record-in }}
         AHEM_LOG_BRANCH: ${{ inputs.log-branch }}
         AHEM_DRY_RUN: ${{ inputs.dry-run }}
         AHEM_SCRIPT: ${{ github.action_path }}/ahem.sh

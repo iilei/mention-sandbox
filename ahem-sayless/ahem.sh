@@ -7,13 +7,9 @@ set -eu
 ref=${AHEM_REF:-HEAD}
 lookback=${AHEM_LOOKBACK:-7 days}
 only=${AHEM_ONLY:-}
-ack=${AHEM_ACK:-*-Ack-Request}
-mention=${AHEM_MENTION:-*}
-ignore=${AHEM_IGNORE:-}
 dry_run=${AHEM_DRY_RUN:-true}
 limit=${AHEM_LIMIT:-20}
 bot=${AHEM_BOT:-github-actions[bot]}
-record_in=${AHEM_RECORD_IN:-comments}
 log_branch=${AHEM_LOG_BRANCH:-ahem-sayless}
 repo=${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to OWNER/REPO}
 marker='<!-- ahem-sayless:v1 -->'
@@ -22,7 +18,6 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'ahem-sayless: %s\n' "$*" >&2; exit 2; }
 
 case $dry_run in true | false) ;; *) fail "dry-run must be true or false, not '$dry_run'" ;; esac
-case $record_in in comments | commits) ;; *) fail "record-in must be comments or commits, not '$record_in'" ;; esac
 git check-ref-format "refs/heads/$log_branch" || fail "not a branch name: $log_branch"
 case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esac
 [ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (actions/checkout with fetch-depth: 0)'
@@ -30,16 +25,24 @@ case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esa
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# matches KEY "PATTERN PATTERN": case-insensitive, * allowed
-matches() {
+# The map from trailer keys to flows, one "Key: flow" per line, * allowed in the key. The first match wins, and
+# the defaults come last, so "*: ignore" switches them off.
+#   mention  tell the person            ask     ask for a thumbs up and show who still has to answer
+#   ignore   do nothing                 record  like ask, and keep the answer on the log branch
+defaults='*-Ack-Request: ask
+*-Ack-By: ignore
+*: mention'
+printf '%s\n%s\n' "${AHEM_FLOWS:-}" "$defaults" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$tmp/lines"
+bad=$(grep -vE '^[A-Za-z0-9*-]+:[[:space:]]*(mention|ask|record|ignore)$' "$tmp/lines" || true)
+[ -z "$bad" ] || fail "flows: expected \"Key: mention|ask|record|ignore\", got: $bad"
+sed -E 's/:[[:space:]]*/ /' "$tmp/lines" | tr '[:upper:]' '[:lower:]' > "$tmp/flows"
+
+flow_of() {
   _key=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
-  set -f
-  for _p in $(printf %s "$2" | tr '[:upper:]' '[:lower:]'); do
+  while read -r _p _f; do
     # shellcheck disable=SC2254 # the pattern is meant to be one
-    case $_key in $_p) set +f; return 0 ;; esac
-  done
-  set +f
-  return 1
+    case $_key in $_p) say "$_f"; return ;; esac
+  done < "$tmp/flows"
 }
 
 # Prints "KEY NAME" for every whole line "Key: @name" (also "@a, @b"). Unlike git's own parser this also finds
@@ -52,15 +55,16 @@ trailers() {
     done
 }
 
-# Sorts the people named in a commit into $tmp/ack (asked for a thumbs up) and $tmp/fyi (only informed).
+# Sorts the people named in a commit: $tmp/fyi (mention), $tmp/ack (ask or record) and $tmp/rec (record).
 classify() {
-  : > "$tmp/ack"; : > "$tmp/fyi"
+  : > "$tmp/ack"; : > "$tmp/fyi"; : > "$tmp/rec"
   trailers "$1" > "$tmp/trailers"
   while read -r k name; do
-    if matches "$k" "$ignore" || matches "$k" '*-Ack-By'; then continue
-    elif matches "$k" "$ack"; then say "$name" >> "$tmp/ack"
-    elif matches "$k" "$mention"; then say "$name" >> "$tmp/fyi"
-    fi
+    case $(flow_of "$k") in
+      mention) say "$name" >> "$tmp/fyi" ;;
+      ask) say "$name" >> "$tmp/ack" ;;
+      record) say "$name" >> "$tmp/ack"; say "$name" >> "$tmp/rec" ;;
+    esac
   done < "$tmp/trailers"
 }
 
@@ -152,7 +156,7 @@ while read -r id sha thumbs url addressed; do
     when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
     state=open; [ -z "$when" ] || state=acknowledged
     printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
-    say "$state $name $sha ${when:--} $url" >> "$tmp/now"
+    if grep -qixF "$name" "$tmp/rec"; then say "$state $name $sha ${when:--} $url" >> "$tmp/now"; fi
   done < "$tmp/people"
 done < "$tmp/asked"
 
@@ -172,7 +176,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # --- The record: every change becomes an empty commit on a branch of its own, and nothing is ever rewritten. ---
-[ "$record_in" = commits ] || exit 0
+grep -q ' record$' "$tmp/flows" || exit 0
 log=refs/ahem/log
 git update-ref -d "$log" 2>/dev/null || true
 rc=0; git ls-remote --exit-code origin "refs/heads/$log_branch" >/dev/null || rc=$?
