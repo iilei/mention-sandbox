@@ -1,0 +1,31 @@
+name: mention test
+on:
+  push:
+    paths: [.github/workflows/mention-test.yml]
+permissions: {}
+jobs:
+  with-read:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs: { ok: "${{ steps.t.outputs.ok }}" }
+    steps: &steps
+      - id: t
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEVEL: ${{ github.job }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          if gh api "$api/commits/397d247b429d004640698303af37851139af9b6a/comments" -f body="Test A ($LEVEL): a new comment that mentions @iilei" --jq .html_url; then
+            id=$(gh api "$api/commits/cd328e75848e8d97a8355f0f86dc59712c992e6b/comments" -f body="Test B ($LEVEL): no mention yet" --jq .id)
+            sleep 20
+            gh api -X PATCH "$api/comments/$id" -f body="Test B ($LEVEL): an edit added @iilei" --jq .html_url
+            echo ok=true >> "$GITHUB_OUTPUT"
+          else
+            echo ok=false >> "$GITHUB_OUTPUT"
+          fi
+  with-write:
+    needs: with-read
+    if: needs.with-read.outputs.ok != 'true'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps: *steps
