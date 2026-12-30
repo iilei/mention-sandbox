@@ -3,6 +3,8 @@ description: A polite nudge from your commit trailers. Comments on commits that 
 inputs:
   ref: { description: Branch or commit to scan., default: HEAD }
   lookback: { description: How far back to look., default: 7 days }
+  track: { description: How far back to follow reactions., default: 90 days }
+  autoheal-shallow: { description: "In a shallow checkout, fetch the commits of the last track (window), all of them (full) or none (never).", default: window }
   only: { description: Look at this one commit only., default: "" }
   ask-reaction:
     description: |
@@ -30,6 +32,8 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         AHEM_REF: ${{ inputs.ref }}
         AHEM_LOOKBACK: ${{ inputs.lookback }}
+        AHEM_TRACK: ${{ inputs.track }}
+        AHEM_AUTOHEAL_SHALLOW: ${{ inputs.autoheal-shallow }}
         AHEM_ONLY: ${{ inputs.only }}
         AHEM_ASK_REACTION: ${{ inputs.ask-reaction }}
         AHEM_REACTIONS: ${{ inputs.reactions }}

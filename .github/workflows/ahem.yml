@@ -13,7 +13,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
       - uses: ./ahem-sayless
         with:
           only: "d1c203505acd13555b233b491d1dcbf6e39300b5"

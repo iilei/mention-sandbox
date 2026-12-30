@@ -41,6 +41,15 @@ db react "$A" al.ice_1:thumbsup_tone2 al.ice_1:duck bob:thumbsup; run; ok 'reads
 ok 'the log says what was ignored' 'grep -q "duck from al.ice_1 ignored: has no meaning" "$t/log" && grep -q "thumbsup from bob ignored: wasn.t asked" "$t/log"'
 db react "$A"; run; ok 'none left means open again' '[ "$(lg -1)" = "open: al.ice_1 $sa" ] && [ "$(lg | wc -l)" -eq 3 ]'
 D=$(c -m 'fix: later' -m 'Sec-Ack-Request: @dan'); db broken x on; ok 'if GitLab gives no answer, nobody is asked' '! run && db broken x off && [ "$(db count "$D")" = 0 ]'
-ok 'a wrong token fails' '! run AHEM_TOKEN=nope && grep -q "accept the token" "$t/log"'; ok 'a missing token fails' '! run AHEM_TOKEN= && grep -q "project access token" "$t/log"'
+git --git-dir="$t/srv/g/p.git" config uploadpack.allowFilter true
+echo big > big; git add big; OLD=$(GIT_COMMITTER_DATE="$(date -d '100 days ago' +%s) +0000" c -m 'old' -m 'Notify: @old'); X=$(c -m 'fix: new' -m 'Sec-Ack-Request: @fay'); echo big2 > big; git add big; Y=$(c -m 'top')
+git push -q "$t/srv/g/p.git" HEAD:main 2>/dev/null; hdr="Authorization: Basic $(printf oauth2:glpat-test | base64)"
+cl() { cd "$t"; rm -rf "$t/s"; git -c http.extraHeader="$hdr" clone -q --depth 1 "$url/g/p.git" "$t/s" 2>/dev/null; cd "$t/s"; git remote set-url origin /nowhere; }
+cl; run AHEM_AUTOHEAL_SHALLOW=never; ok 'never leaves a shallow checkout alone' '[ "$(git rev-list --count HEAD)" -eq 1 ] && [ "$(db count "$X")" = 0 ]'
+run; ok 'a shallow checkout is healed as far as the window' '[ "$(db count "$X")" = 1 ] && ! git cat-file -e "$OLD" 2>/dev/null'
+ok 'without fetching any files' '! GIT_NO_LAZY_FETCH=1 git cat-file -e "$X^{tree}" 2>/dev/null'
+run; ok 'and again without asking twice' '[ "$(db count "$X")" = 1 ]'
+cl; run AHEM_AUTOHEAL_SHALLOW=full; ok 'full fetches every commit' 'git cat-file -e "$OLD" && [ "$(git rev-parse --is-shallow-repository)" = false ]'
+cd "$t/r"; ok 'a wrong token fails' '! run AHEM_TOKEN=nope && grep -q "accept the token" "$t/log"'; ok 'a missing token fails' '! run AHEM_TOKEN= && grep -q "project access token" "$t/log"'
 run; ok 'the token never appears in the log' '! grep -q glpat "$t/log"'
 echo "all $n passed on gitlab"

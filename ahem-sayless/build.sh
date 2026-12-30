@@ -38,6 +38,10 @@ spec:
     track:
       description: How far back to look for reactions.
       default: 90 days
+    autoheal-shallow:
+      description: In a shallow checkout, fetch the commits of the last track (window), all of them (full) or none (never).
+      default: window
+      options: [window, full, never]
     limit:
       description: Most comments per run.
       default: "20"
@@ -58,7 +62,9 @@ ahem-sayless:
   # One at a time: two runs at once could both ask.
   resource_group: ahem-sayless
   variables:
-    GIT_DEPTH: "0"
+    # The script fetches the commits it needs itself.
+    GIT_DEPTH: "1"
+    AHEM_AUTOHEAL_SHALLOW: $[[ inputs.autoheal-shallow ]]
     AHEM_TOKEN_VARIABLE: $[[ inputs.token-variable ]]
     AHEM_ASK_REACTION:
       value: $[[ inputs.ask-reaction ]]

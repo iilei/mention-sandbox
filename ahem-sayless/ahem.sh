@@ -1,7 +1,7 @@
 #!/bin/sh
 # ahem-sayless: reads trailers such as "Notify: @bob" from new commits on a branch and
 # comments on exactly those commits, so that the people named get a notification.
-# Needs git and a full checkout, on GitHub also gh, on GitLab curl and jq. Settings come from AHEM_* variables,
+# Needs git and a checkout (a shallow one will do), on GitHub also gh, on GitLab curl and jq. Settings come from AHEM_* variables,
 # which action.yml and templates/ahem.yml set.
 set -eu
 
@@ -12,6 +12,7 @@ dry_run=${AHEM_DRY_RUN:-true}
 limit=${AHEM_LIMIT:-20}
 log_branch=${AHEM_LOG_BRANCH:-ahem-sayless}
 track=${AHEM_TRACK:-90 days}
+heal=${AHEM_AUTOHEAL_SHALLOW:-window}
 forge=${AHEM_FORGE:-$([ -n "${GITLAB_CI:-}" ] && echo gitlab || echo github)}
 marker='<!-- ahem-sayless:v1 -->'
 
@@ -21,7 +22,7 @@ fail() { printf 'ahem-sayless: %s\n' "$*" >&2; exit 2; }
 case $dry_run in true | false) ;; *) fail "dry-run must be true or false, not '$dry_run'" ;; esac
 git check-ref-format "refs/heads/$log_branch" || fail "not a branch name: $log_branch"
 case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esac
-[ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (fetch-depth: 0 on GitHub, GIT_DEPTH: 0 on GitLab)'
+case $heal in window | full | never) ;; *) fail "autoheal-shallow must be window, full or never, not '$heal'" ;; esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -102,9 +103,8 @@ case $forge in
       rm -f "$tmp/gl/$1"
       printf '%s\n' "$CI_SERVER_URL/$CI_PROJECT_PATH/-/commit/$1"
     }
-    # GitLab has no list of all comments on commits, so this looks at the commits of the last while that ask someone.
+    # GitLab has no list of all comments on commits, so this looks at every commit in the window that asks someone.
     our_comments() {
-      git log --reverse --since="$track" --format=%H "$ref" > "$tmp/tracked"
       while read -r _sha; do
         classify "$_sha"
         [ -s "$tmp/ack" ] || continue
@@ -189,6 +189,20 @@ classify() {
 
 names() { sort -fu "$1" | sed 's/^/@/' | paste -sd ' ' - | sed 's/ /, /g'; }
 
+# A shallow checkout is healed as far as the window reaches. Only commits are fetched (tree:0), since the messages are
+# all this needs, so it stays cheap in large repositories.
+if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+  tip=$(git rev-parse "$ref^{commit}")
+  # git counts "90 days" from now; the tip being older means that there is nothing in the window to fetch.
+  if [ "$heal" = never ]; then say 'history: shallow, and autoheal-shallow is never; older commits stay unseen'
+  elif [ "$heal" = full ]; then say 'history: shallow, fetching all commits'; git fetch -q --filter=tree:0 --unshallow "$remote" "$tip"
+  elif [ -n "$(git log -1 --since="$track" --format=%H "$tip")" ]; then
+    say "history: shallow, fetching the commits of the last $track"
+    git fetch -q --filter=tree:0 --shallow-since="$track" "$remote" "$tip"
+  fi || fail "can't fetch more history; check out more yourself (fetch-depth or GIT_DEPTH: 0), or set autoheal-shallow: never"
+fi
+git log --reverse --since="$track" --format=%H "$ref" > "$tmp/tracked"
+
 if [ -n "$only" ]; then
   git rev-parse -q --verify "$only^{commit}" > "$tmp/shas" || fail "no such commit: $only"
 else
@@ -252,7 +266,7 @@ our_comments > "$tmp/asked"
 
 : > "$tmp/status"; : > "$tmp/now"
 while read -r id sha total url addressed; do
-  git cat-file -e "$sha^{commit}" 2>/dev/null || continue
+  grep -qx "$sha" "$tmp/tracked" || continue
   classify "$sha"
   # Only what was asked for is tracked. A plain mention is sent and forgotten.
   [ -s "$tmp/ack" ] || continue
