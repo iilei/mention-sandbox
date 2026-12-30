@@ -4,15 +4,21 @@ inputs:
   ref: { description: Branch or commit to scan., default: HEAD }
   lookback: { description: How far back to look., default: 7 days }
   only: { description: Look at this one commit only., default: "" }
-  flows:
+  ask-reaction:
     description: |
-      What each trailer key does, one "Key: flow" per line. mention tells the person; record also asks for a thumbs
-      up and keeps the answer on the log branch. Other keys are left alone.
+      Which trailer keys notify the person named, one "Key: true|false" per line. true also asks for a reaction and
+      keeps the answer on the log branch. Other keys are left alone.
     default: |
-      Notify: mention
-      Sec-Ack-Request: record
+      Notify: false
+      Sec-Ack-Request: true
+  reactions:
+    description: |
+      What a reaction means, one "emoji: meaning" per line. Other reactions are ignored.
+    default: |
+      👍: acknowledged
+      👎: declined
   limit: { description: Most comments per run., default: "20" }
-  log-branch: { description: The branch that the record flow writes to., default: ahem-sayless }
+  log-branch: { description: The branch that keeps the answers., default: ahem-sayless }
   dry-run: { description: Print the comments instead of posting them., default: "false" }
   token: { description: Needs contents write., default: "${{ github.token }}" }
 runs:
@@ -24,7 +30,8 @@ runs:
         AHEM_REF: ${{ inputs.ref }}
         AHEM_LOOKBACK: ${{ inputs.lookback }}
         AHEM_ONLY: ${{ inputs.only }}
-        AHEM_FLOWS: ${{ inputs.flows }}
+        AHEM_ASK_REACTION: ${{ inputs.ask-reaction }}
+        AHEM_REACTIONS: ${{ inputs.reactions }}
         AHEM_LIMIT: ${{ inputs.limit }}
         AHEM_LOG_BRANCH: ${{ inputs.log-branch }}
         AHEM_DRY_RUN: ${{ inputs.dry-run }}

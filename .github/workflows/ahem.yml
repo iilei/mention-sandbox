@@ -15,4 +15,8 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: ./ahem-sayless
         with:
-          only: "5cf20c7bf7405e65c175c044e1cb68a8a88a3eb8"
+          only: "d1c203505acd13555b233b491d1dcbf6e39300b5"
+          reactions: |
+            👍: acknowledged
+            👎: declined
+            👀: looking

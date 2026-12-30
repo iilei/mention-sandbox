@@ -25,20 +25,39 @@ case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esa
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# The map from trailer keys to flows, one "Key: flow" per line. Keys that aren't in it are left alone.
-#   mention  tell the person
-#   record   ask the person for a thumbs up and keep the answer on the log branch
-defaults='Notify: mention
-Sec-Ack-Request: record'
-printf '%s\n' "${AHEM_FLOWS:-$defaults}" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' > "$tmp/lines"
-[ -s "$tmp/lines" ] || fail 'flows is empty'
-bad=$(grep -vE '^[A-Za-z][A-Za-z0-9-]*:[[:space:]]*(mention|record)$' "$tmp/lines" || true)
-[ -z "$bad" ] || fail "flows: expected \"Key: mention\" or \"Key: record\", got: $bad"
-sed -E 's/:[[:space:]]*/ /' "$tmp/lines" | tr '[:upper:]' '[:lower:]' > "$tmp/flows"
-twice=$(cut -d' ' -f1 "$tmp/flows" | sort | uniq -d | paste -sd ' ' -)
-[ -z "$twice" ] || fail "flows: listed twice: $twice"
+# Both maps are "left: right" lines; # starts a comment.
+lines() { printf '%s\n' "$1" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d; s/:[[:space:]]*([^:]*)$/ \1/'; }
+once() { _t=$(cut -d' ' -f1 "$2" | sort | uniq -d | paste -sd ' ' -); [ -z "$_t" ] || fail "$1: listed twice: $_t"; }
 
-flow_of() { awk -v k="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')" '$1 == k { print $2 }' "$tmp/flows"; }
+# Which trailer keys count, and whether the person is asked for a reaction. Other keys are left alone.
+lines "${AHEM_ASK_REACTION:-Notify: false
+Sec-Ack-Request: true}" | tr '[:upper:]' '[:lower:]' > "$tmp/keys"
+[ -s "$tmp/keys" ] || fail 'ask-reaction is empty'
+bad=$(grep -vE '^[a-z][a-z0-9-]* (true|false)$' "$tmp/keys" || true)
+[ -z "$bad" ] || fail "ask-reaction: expected \"Key: true\" or \"Key: false\", got: $bad"
+once ask-reaction "$tmp/keys"
+
+# What a reaction means. Stored as "API-NAME MEANING EMOJI".
+lines "${AHEM_REACTIONS:-👍: acknowledged
+👎: declined}" > "$tmp/lines"
+[ -s "$tmp/lines" ] || fail 'reactions is empty'
+while read -r sign meaning rest; do
+  case $sign in
+    👍 | +1) sign='+1' emoji=👍 ;; 👎 | -1) sign='-1' emoji=👎 ;; 😄 | laugh) sign=laugh emoji=😄 ;;
+    🎉 | hooray) sign=hooray emoji=🎉 ;; 😕 | confused) sign=confused emoji=😕 ;; ❤️ | ❤ | heart) sign=heart emoji=❤️ ;;
+    🚀 | rocket) sign=rocket emoji=🚀 ;; 👀 | eyes) sign=eyes emoji=👀 ;;
+    *) fail "reactions: GitHub has no $sign; it offers 👍 👎 😄 🎉 😕 ❤️ 🚀 👀" ;;
+  esac
+  [ -z "$rest" ] || meaning="$meaning $rest"
+  case $meaning in
+    open | withdrawn) fail "reactions: $meaning is used by ahem-sayless itself" ;;
+    '' | *[!a-z0-9-]*) fail "reactions: a meaning is one word in lower case, such as acknowledged, got: $meaning" ;;
+  esac
+  say "$sign $meaning $emoji"
+done < "$tmp/lines" > "$tmp/reactions" || exit 2
+once reactions "$tmp/reactions"
+
+asks() { awk -v k="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')" '$1 == k { print $2 }' "$tmp/keys"; }
 
 # Prints "KEY NAME" for every whole line "Key: @name" (also "@a, @b"). Unlike git's own parser this also finds
 # trailers in the middle of a message, where squash merges leave them.
@@ -50,14 +69,14 @@ trailers() {
     done
 }
 
-# Sorts the people named in a commit into $tmp/fyi (mention) and $tmp/ack (record).
+# Sorts the people named in a commit into $tmp/fyi (only told) and $tmp/ack (asked for a reaction).
 classify() {
   : > "$tmp/ack"; : > "$tmp/fyi"
   trailers "$1" > "$tmp/trailers"
   while read -r k name; do
-    case $(flow_of "$k") in
-      mention) say "$name" >> "$tmp/fyi" ;;
-      record) say "$name" >> "$tmp/ack" ;;
+    case $(asks "$k") in
+      false) say "$name" >> "$tmp/fyi" ;;
+      true) say "$name" >> "$tmp/ack" ;;
     esac
   done < "$tmp/trailers"
 }
@@ -109,7 +128,7 @@ while read -r sha; do
   {
     say "$marker"
     say "Ahem. \`$title\`"
-    if [ -s "$tmp/ack" ]; then say; say "$(names "$tmp/ack"), please acknowledge this commit with 👍."; fi
+    if [ -s "$tmp/ack" ]; then say; say "$(names "$tmp/ack"), please react to this comment: $(awk '{ printf "%s%s %s", (NR > 1 ? " · " : ""), $3, $2 }' "$tmp/reactions")"; fi
     if [ -s "$tmp/fyi" ]; then say; say "$(names "$tmp/fyi"), this is for your information. No reply needed."; fi
   } > "$tmp/body"
 
@@ -122,44 +141,46 @@ while read -r sha; do
 done < "$tmp/shas"
 say "asked: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothing posted)' || true)"
 
-# --- What came back: one line per person and commit, read from the thumbs up on our own comments. ---
+# --- What came back: one line per person and commit, read from the reactions to our own comments. ---
 # The trailers say who was asked and how; the comment only says who was really addressed.
 gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
   | select(.user.login == "'"$bot"'" and (.body | startswith("'"$marker"'")))
-  | [(.id | tostring), .commit_id, (.reactions["+1"] | tostring), .html_url, ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
+  | [(.id | tostring), .commit_id, (.reactions.total_count | tostring), .html_url, ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
   | join(" ")' > "$tmp/asked"
 
 : > "$tmp/status"; : > "$tmp/now"
-while read -r id sha thumbs url addressed; do
+while read -r id sha total url addressed; do
   git cat-file -e "$sha^{commit}" 2>/dev/null || continue
   classify "$sha"
   # Only what was asked for is tracked. A plain mention is sent and forgotten.
   [ -s "$tmp/ack" ] || continue
-  : > "$tmp/thumbs"
-  if [ "$thumbs" -gt 0 ]; then
-    gh api --paginate "repos/$repo/comments/$id/reactions?content=%2B1&per_page=100" \
-      --jq '.[] | .user.login + " " + .created_at' > "$tmp/thumbs" < /dev/null
+  : > "$tmp/came"
+  if [ "$total" -gt 0 ]; then
+    gh api --paginate "repos/$repo/comments/$id/reactions?per_page=100" \
+      --jq '.[] | .user.login + " " + .content + " " + .created_at' > "$tmp/came" < /dev/null
   fi
   title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
   sort -fu "$tmp/ack" > "$tmp/people"
   while read -r name; do
-    # Only the named person's thumb counts, and only if the comment addressed them.
+    # Only the named person's reactions count, and only if the comment addressed them.
     case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
       *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
     esac
-    when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
-    state=open; [ -z "$when" ] || state=acknowledged
+    # Their latest reaction with a meaning decides, so taking it back falls back to the one before.
+    answer=$(awk -v n="$name" 'NR == FNR { m[$1] = $2; next }
+      tolower($1) == tolower(n) && ($2 in m) && $3 >= t { t = $3; a = m[$2] " " $3 } END { print a }' "$tmp/reactions" "$tmp/came")
+    state=${answer%% *}; when=${answer#* }; state=${state:-open}
     printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
     say "$state $name $sha ${when:--} $url" >> "$tmp/now"
   done < "$tmp/people"
 done < "$tmp/asked"
 
 say; say 'status:'
-if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'no acknowledgements asked for'; fi
+if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'no reactions asked for'; fi
 if [ -n "${AHEM_STATUS_FILE:-}" ]; then sort "$tmp/status" > "$AHEM_STATUS_FILE"; fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    for state in open acknowledged; do
+    for state in open $(cut -d" " -f2 "$tmp/reactions" | sort -u); do
       grep -q "^$state	" "$tmp/status" || continue
       say "### $state"; say
       # No @ here: a summary shouldn't look like another request.
@@ -170,7 +191,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # --- The record: every change becomes an empty commit on a branch of its own, and nothing is ever rewritten. ---
-grep -q ' record$' "$tmp/flows" || exit 0
+grep -q ' true$' "$tmp/keys" || exit 0
 log=refs/ahem/log
 git update-ref -d "$log" 2>/dev/null || true
 rc=0; git ls-remote --exit-code origin "refs/heads/$log_branch" >/dev/null || rc=$?
@@ -196,8 +217,10 @@ new=0
 while read -r state name sha when url; do
   last=$(awk -v n="$name" -v c="$sha" 'tolower($2) == tolower(n) && $3 == c { s = $1 } END { print s }' "$tmp/last")
   case $last:$state in
-    acknowledged:open) state=withdrawn ;;
+    :open) ;;
     withdrawn:open) continue ;;
+    open:open) ;;
+    *:open) state=withdrawn ;;
   esac
   [ "$last" != "$state" ] || continue
   parent=$(git rev-parse -q --verify "$log" || true)
