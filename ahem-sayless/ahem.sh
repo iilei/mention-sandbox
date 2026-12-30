@@ -50,7 +50,7 @@ while read -r sign meaning rest; do
   esac
   [ -z "$rest" ] || meaning="$meaning $rest"
   case $meaning in
-    open | withdrawn) fail "reactions: $meaning is used by ahem-sayless itself" ;;
+    open) fail 'reactions: open is what ahem-sayless itself calls a request without a reaction' ;;
     '' | *[!a-z0-9-]*) fail "reactions: a meaning is one word in lower case, such as acknowledged, got: $meaning" ;;
   esac
   say "$sign $meaning $emoji"
@@ -157,7 +157,7 @@ while read -r id sha total url addressed; do
   : > "$tmp/came"
   if [ "$total" -gt 0 ]; then
     gh api --paginate "repos/$repo/comments/$id/reactions?per_page=100" \
-      --jq '.[] | .user.login + " " + .content + " " + .created_at' > "$tmp/came" < /dev/null
+      --jq '.[] | .user.login + " " + .content' > "$tmp/came" < /dev/null
   fi
   title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
   sort -fu "$tmp/ack" > "$tmp/people"
@@ -166,14 +166,11 @@ while read -r id sha total url addressed; do
     case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
       *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
     esac
-    # With several reactions, the one listed first in the map decides. Their order in time can't, because GitLab
-    # doesn't say when a reaction was given.
-    answer=$(awk -v n="$name" 'NR == FNR { m[$1] = $2; p[$1] = NR; next }
-      tolower($1) == tolower(n) && ($2 in m) && (!b || p[$2] < b) { b = p[$2]; a = m[$2] " " $3 }
-      END { print a }' "$tmp/reactions" "$tmp/came")
-    state=${answer%% *}; when=${answer#* }; state=${state:-open}
-    printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
-    say "$state $name $sha ${when:--} $url" >> "$tmp/now"
+    # The state is simply what is there now: every reaction of theirs that has a meaning, or open.
+    state=$(awk -v n="$name" 'NR == FNR { if (tolower($1) == tolower(n)) has[$2] = 1; next }
+      $1 in has { s = s (s ? "," : "") $2 } END { print (s ? s : "open") }' "$tmp/came" "$tmp/reactions")
+    printf '%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "$title" >> "$tmp/status"
+    say "$state $name $sha $url" >> "$tmp/now"
   done < "$tmp/people"
 done < "$tmp/asked"
 
@@ -182,17 +179,12 @@ if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'no reactions asked f
 if [ -n "${AHEM_STATUS_FILE:-}" ]; then sort "$tmp/status" > "$AHEM_STATUS_FILE"; fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    for state in open $(cut -d" " -f2 "$tmp/reactions" | sort -u); do
-      grep -q "^$state	" "$tmp/status" || continue
-      say "### $state"; say
-      # No @ here: a summary shouldn't look like another request.
-      awk -F'\t' -v s="$state" '$1 == s { print "- `" $5 "` (" $3 "), " $2 ($4 == "-" ? "" : ", " $4) }' "$tmp/status"
-      say
-    done
+    # No @ here: a summary shouldn't look like another request.
+    sort "$tmp/status" | awk -F'\t' '$1 != s { s = $1; print "\n### " s "\n" } { print "- `" $4 "` (" $3 "), " $2 }'
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
-# --- The record: every change becomes an empty commit on a branch of its own, and nothing is ever rewritten. ---
+# --- The record: every state that differs from the last run becomes an empty commit on a branch of its own, and nothing is ever rewritten. ---
 grep -q ' true$' "$tmp/keys" || exit 0
 log=refs/ahem/log
 git update-ref -d "$log" 2>/dev/null || true
@@ -216,21 +208,14 @@ export GIT_AUTHOR_EMAIL="${AHEM_EMAIL:-41898282+github-actions[bot]@users.norepl
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 empty=$(git mktree < /dev/null)
 new=0
-while read -r state name sha when url; do
+while read -r state name sha url; do
   last=$(awk -v n="$name" -v c="$sha" 'tolower($2) == tolower(n) && $3 == c { s = $1 } END { print s }' "$tmp/last")
-  case $last:$state in
-    :open) ;;
-    withdrawn:open) continue ;;
-    open:open) ;;
-    *:open) state=withdrawn ;;
-  esac
   [ "$last" != "$state" ] || continue
   parent=$(git rev-parse -q --verify "$log" || true)
   # No @: the record must not look like a request.
   commit=$({
     say "$state: $name $(git rev-parse --short "$sha")"; say
     say "Ahem-State: $state"; say "Ahem-Person: $name"; say "Ahem-Commit: $sha"
-    [ "$when" = - ] || say "Ahem-When: $when"
     say "Ahem-Source: $url"
   } | git commit-tree "$empty" ${parent:+-p "$parent"})
   git update-ref "$log" "$commit"
