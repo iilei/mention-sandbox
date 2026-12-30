@@ -150,7 +150,7 @@ while read -r id sha thumbs url addressed; do
       esac
       when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
       case $kind:$when in
-        ack:) state=open ;; ack:*) state=acknowledged ;; fyi:) state=informed ;; fyi:*) state=seen ;;
+        ack:) state=open ;; fyi:) state=informed ;; *) state=acknowledged ;;
       esac
       printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
       say "$state $name $sha ${when:--} $url" >> "$tmp/now"
@@ -163,7 +163,7 @@ if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'nobody has been aske
 if [ -n "${AHEM_STATUS_FILE:-}" ]; then sort "$tmp/status" > "$AHEM_STATUS_FILE"; fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    for state in open acknowledged seen informed; do
+    for state in open acknowledged informed; do
       grep -q "^$state	" "$tmp/status" || continue
       say "### $state"; say
       # No @ here: a summary shouldn't look like another request.
@@ -200,7 +200,7 @@ new=0
 while read -r state name sha when url; do
   last=$(awk -v n="$name" -v c="$sha" 'tolower($2) == tolower(n) && $3 == c { s = $1 } END { print s }' "$tmp/last")
   case $last:$state in
-    acknowledged:open | seen:informed) state=withdrawn ;;
+    acknowledged:open | acknowledged:informed) state=withdrawn ;;
     withdrawn:open | withdrawn:informed) continue ;;
   esac
   [ "$last" != "$state" ] || continue
