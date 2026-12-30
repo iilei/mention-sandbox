@@ -1,4 +1,4 @@
-# records what is there when it runs
+# same script for GitHub and GitLab
 name: ahem-sayless
 on:
   workflow_dispatch:

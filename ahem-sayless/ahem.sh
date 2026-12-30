@@ -1,7 +1,8 @@
 #!/bin/sh
 # ahem-sayless: reads trailers such as "Notify: @bob" from new commits on a branch and
 # comments on exactly those commits, so that the people named get a notification.
-# Needs: git, gh, a full checkout. Settings come from AHEM_* variables (see action.yml).
+# Needs git and a full checkout, on GitHub also gh, on GitLab curl and jq. Settings come from AHEM_* variables,
+# which action.yml and templates/ahem.yml set.
 set -eu
 
 ref=${AHEM_REF:-HEAD}
@@ -9,9 +10,9 @@ lookback=${AHEM_LOOKBACK:-7 days}
 only=${AHEM_ONLY:-}
 dry_run=${AHEM_DRY_RUN:-true}
 limit=${AHEM_LIMIT:-20}
-bot=${AHEM_BOT:-github-actions[bot]}
 log_branch=${AHEM_LOG_BRANCH:-ahem-sayless}
-repo=${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to OWNER/REPO}
+track=${AHEM_TRACK:-90 days}
+forge=${AHEM_FORGE:-$([ -n "${GITLAB_CI:-}" ] && echo gitlab || echo github)}
 marker='<!-- ahem-sayless:v1 -->'
 
 say() { printf '%s\n' "$*"; }
@@ -20,10 +21,102 @@ fail() { printf 'ahem-sayless: %s\n' "$*" >&2; exit 2; }
 case $dry_run in true | false) ;; *) fail "dry-run must be true or false, not '$dry_run'" ;; esac
 git check-ref-format "refs/heads/$log_branch" || fail "not a branch name: $log_branch"
 case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esac
-[ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (actions/checkout with fetch-depth: 0)'
+[ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (fetch-depth: 0 on GitHub, GIT_DEPTH: 0 on GitLab)'
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+# --- The two forges. Each offers the same five functions; everything below them is shared.
+#   already_asked SHA    is our comment there?       author_of SHA          the author's username, if known
+#   comment SHA FILE     post it, print its page     reactions_to ID SHA    "WHO REACTION" lines
+#   our_comments         "ID SHA REACTIONS PAGE NAME,NAME" lines
+case $forge in
+  github)
+    repo=${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to OWNER/REPO}
+    bot=${AHEM_BOT:-github-actions[bot]}
+    email="41898282+github-actions[bot]@users.noreply.github.com"
+    remote=origin
+    namechars='A-Za-z0-9-'
+
+    already_asked() {
+      gh api --paginate "repos/$repo/commits/$1/comments" --jq '.[] | select(.user.login == "'"$bot"'") | .body' > "$tmp/comments" < /dev/null ||
+        fail "can't read the comments on $1, so stopping rather than asking twice"
+      grep -qF "$marker" "$tmp/comments"
+    }
+    author_of() { gh api "repos/$repo/commits/$1" --jq '.author.login // ""' < /dev/null; }
+    comment() { gh api "repos/$repo/commits/$1/comments" -f body="$(cat "$2")" --jq .html_url < /dev/null; }
+    our_comments() {
+      gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
+        | select(.user.login == "'"$bot"'" and (.body | startswith("'"$marker"'")))
+        | [(.id | tostring), .commit_id, (.reactions.total_count | tostring), .html_url, ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
+        | join(" ")' < /dev/null
+    }
+    reactions_to() { gh api --paginate "repos/$repo/comments/$1/reactions?per_page=100" --jq '.[] | .user.login + " " + .content' < /dev/null; }
+    ;;
+  gitlab)
+    : "${CI_API_V4_URL:?}" "${CI_PROJECT_ID:?}" "${CI_PROJECT_PATH:?}" "${CI_SERVER_URL:?}" "${CI_SERVER_HOST:?}"
+    graphql=${CI_API_GRAPHQL_URL:-$CI_SERVER_URL/api/graphql}
+    [ -n "${AHEM_TOKEN:-}" ] || fail 'needs a project access token (api scope, Developer role): the job token can neither comment nor read reactions'
+    namechars='A-Za-z0-9_.-'
+
+    # The token goes in through stdin, so it shows up neither in the process list nor in the log.
+    call() {
+      printf 'header = "PRIVATE-TOKEN: %s"\n' "$AHEM_TOKEN" |
+        curl --config - --fail-with-body --silent --show-error --max-time 60 -H 'Content-Type: application/json' "$@"
+    }
+    bot=$(call "$CI_API_V4_URL/user" | jq -er .username) || fail "GitLab doesn't accept the token"
+    email="$bot@noreply.$CI_SERVER_HOST"
+    # Not origin: the runner has put the job token there, and that one can't push.
+    remote=$CI_SERVER_URL/$CI_PROJECT_PATH.git
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.$CI_SERVER_URL/.extraHeader
+    GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'oauth2:%s' "$AHEM_TOKEN" | base64 | tr -d '\n')"
+    export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+
+    # Everything about a commit in one query, kept in $tmp/gl/SHA: REST has no reactions for comments on commits.
+    mkdir "$tmp/gl"
+    load() {
+      [ ! -e "$tmp/gl/$1" ] || return 0
+      _after=null; : > "$tmp/pages"
+      while :; do
+        jq -n --arg p "$CI_PROJECT_PATH" --arg r "$1" --argjson a "$_after" '{variables: {p: $p, r: $r, a: $a}, query: "
+          query($p: ID!, $r: String!, $a: String) { project(fullPath: $p) { repository { commit(ref: $r) {
+            author { username }
+            notes(after: $a) { pageInfo { hasNextPage endCursor }
+              nodes { id body url system author { username } awardEmoji { nodes { name user { username } } } } } } } } }"}' > "$tmp/query"
+        call --data @"$tmp/query" "$graphql" > "$tmp/page"
+        # Without an answer we can't know whether someone was asked already, so stop instead of asking twice.
+        jq -e '.errors == null and .data.project.repository.commit != null' "$tmp/page" > /dev/null ||
+          fail "GitLab doesn't show commit $1 to $bot: $(jq -c '.errors // "not found"' "$tmp/page")"
+        jq -c '.data.project.repository.commit' "$tmp/page" >> "$tmp/pages"
+        [ "$(jq '.data.project.repository.commit.notes.pageInfo.hasNextPage' "$tmp/page")" = true ] || break
+        _after=$(jq '.data.project.repository.commit.notes.pageInfo.endCursor' "$tmp/page")
+      done
+      jq -s --arg bot "$bot" --arg m "$marker" '{author: (.[0].author.username // ""), notes: [.[].notes.nodes[]
+        | select((.system | not) and .author.username == $bot and (.body | startswith($m)))]}' "$tmp/pages" > "$tmp/gl/$1"
+    }
+    already_asked() { load "$1"; jq -e '.notes | length > 0' "$tmp/gl/$1" > /dev/null; }
+    author_of() { load "$1"; jq -r .author "$tmp/gl/$1"; }
+    comment() {
+      jq -Rs '{note: .}' "$2" > "$tmp/note"
+      call --data @"$tmp/note" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/commits/$1/comments" > "$tmp/posted" || { cat "$tmp/posted" >&2; return 1; }
+      rm -f "$tmp/gl/$1"
+      printf '%s\n' "$CI_SERVER_URL/$CI_PROJECT_PATH/-/commit/$1"
+    }
+    # GitLab has no list of all comments on commits, so this looks at the commits of the last while that ask someone.
+    our_comments() {
+      git log --reverse --since="$track" --format=%H "$ref" > "$tmp/tracked"
+      while read -r _sha; do
+        classify "$_sha"
+        [ -s "$tmp/ack" ] || continue
+        load "$_sha"
+        jq -r --arg s "$_sha" '.notes[] | [.id, $s, (.awardEmoji.nodes | length | tostring), .url,
+          ([.body | scan("@([A-Za-z0-9_][A-Za-z0-9_.-]*)") | .[0]] | join(","))] | join(" ")' "$tmp/gl/$_sha"
+      done < "$tmp/tracked"
+    }
+    reactions_to() { jq -r --arg i "$1" '.notes[] | select(.id == $i) | .awardEmoji.nodes[] | .user.username + " " + .name' "$tmp/gl/$2"; }
+    ;;
+  *) fail "unknown forge: $forge" ;;
+esac
 
 # Both maps are "left: right" lines; # starts a comment.
 lines() { printf '%s\n' "$1" | tr -d '\r' | sed -E 's/(^|[[:space:]])#.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d; s/:[[:space:]]*([^:]*)$/ \1/'; }
@@ -76,7 +169,7 @@ asks() { awk -v k="$(printf %s "$1" | tr '[:upper:]' '[:lower:]')" '$1 == k { pr
 # trailers in the middle of a message, where squash merges leave them.
 trailers() {
   git log -1 --format=%B "$1" | tr -d '\r' |
-    sed -nE 's/^([A-Za-z][A-Za-z0-9-]*):[[:space:]]+(@[A-Za-z0-9][A-Za-z0-9-]*([, ]+@[A-Za-z0-9][A-Za-z0-9-]*)*)[[:space:]]*$/\1 \2/p' |
+    sed -nE "s/^([A-Za-z][A-Za-z0-9-]*):[[:space:]]+(@[$namechars]+([, ]+@[$namechars]+)*)[[:space:]]*\$/\\1 \\2/p" |
     while read -r _k _names; do
       for _n in $(printf %s "$_names" | tr ',' ' '); do say "$_k ${_n#@}"; done
     done
@@ -117,11 +210,10 @@ while read -r sha; do
   classify "$sha"
   [ -s "$tmp/ack" ] || [ -s "$tmp/fyi" ] || continue
 
-  gh api --paginate "repos/$repo/commits/$sha/comments" --jq '.[] | select(.user.login == "'"$bot"'") | .body' > "$tmp/comments" < /dev/null
-  if grep -qF "$marker" "$tmp/comments"; then say "$short skipped: already asked"; continue; fi
+  if already_asked "$sha"; then say "$short skipped: already asked"; continue; fi
 
   # Nobody needs to be told about their own commit.
-  author=$(gh api "repos/$repo/commits/$sha" --jq '.author.login // ""' < /dev/null)
+  author=$(author_of "$sha")
   for f in ack fyi; do
     if [ -n "$author" ] && grep -qixF "$author" "$tmp/$f"; then
       say "$short note: @$author is the author and isn't asked"
@@ -148,7 +240,7 @@ while read -r sha; do
   if [ "$dry_run" = true ]; then
     say "$short would comment:"; sed 's/^/    /' "$tmp/body"
   else
-    url=$(gh api "repos/$repo/commits/$sha/comments" -f body="$(cat "$tmp/body")" --jq .html_url < /dev/null)
+    url=$(comment "$sha" "$tmp/body")
     say "$short commented: $url"
   fi
 done < "$tmp/shas"
@@ -156,10 +248,7 @@ say "asked: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothi
 
 # --- What came back: one line per person and commit, read from the reactions to our own comments. ---
 # The trailers say who was asked and how; the comment only says who was really addressed.
-gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
-  | select(.user.login == "'"$bot"'" and (.body | startswith("'"$marker"'")))
-  | [(.id | tostring), .commit_id, (.reactions.total_count | tostring), .html_url, ([.body | scan("@([A-Za-z0-9-]+)") | .[0]] | join(","))]
-  | join(" ")' > "$tmp/asked"
+our_comments > "$tmp/asked"
 
 : > "$tmp/status"; : > "$tmp/now"
 while read -r id sha total url addressed; do
@@ -169,8 +258,7 @@ while read -r id sha total url addressed; do
   [ -s "$tmp/ack" ] || continue
   : > "$tmp/came"
   if [ "$total" -gt 0 ]; then
-    gh api --paginate "repos/$repo/comments/$id/reactions?per_page=100" \
-      --jq '.[] | .user.login + " " + .content' < /dev/null > "$tmp/raw"
+    reactions_to "$id" "$sha" > "$tmp/raw"
     while read -r who what; do
       name=$(plain "$what")
       if [ -n "$name" ]; then say "$who $name"; fi
@@ -209,13 +297,13 @@ fi
 grep -q ' true$' "$tmp/keys" || exit 0
 log=refs/ahem/log
 git update-ref -d "$log" 2>/dev/null || true
-rc=0; git ls-remote --exit-code origin "refs/heads/$log_branch" >/dev/null || rc=$?
+rc=0; git ls-remote --exit-code "$remote" "refs/heads/$log_branch" >/dev/null || rc=$?
 case $rc in
-  0) git fetch -q origin "+refs/heads/$log_branch:$log"
+  0) git fetch -q "$remote" "+refs/heads/$log_branch:$log"
     # A branch with files isn't ours, for example main after a typo in log-branch.
     [ -z "$(git ls-tree "$log")" ] || fail "the branch $log_branch holds files, so it isn't a record; choose another log-branch" ;;
   2) say "no record on $log_branch yet, starting one" ;;
-  *) fail "can't read $log_branch from origin" ;;
+  *) fail "can't read $log_branch from the forge" ;;
 esac
 
 # The last known state per person and commit.
@@ -225,7 +313,7 @@ if git rev-parse -q --verify "$log" >/dev/null; then
 fi
 
 export GIT_AUTHOR_NAME="$bot" GIT_COMMITTER_NAME="$bot"
-export GIT_AUTHOR_EMAIL="${AHEM_EMAIL:-41898282+github-actions[bot]@users.noreply.github.com}"
+export GIT_AUTHOR_EMAIL="${AHEM_EMAIL:-$email}"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 empty=$(git mktree < /dev/null)
 new=0
@@ -245,5 +333,8 @@ done < "$tmp/now"
 
 if [ "$new" -eq 0 ]; then say 'record: nothing new'
 elif [ "$dry_run" = true ]; then say "record: $new new entries (dry run, not pushed)"
-else git push -q origin "$log:refs/heads/$log_branch"; say "record: $new new entries on $log_branch"
+else
+  # GitLab would start a pipeline for the branch; GitHub starts none for its own token.
+  if [ "$forge" = gitlab ]; then set -- -o ci.skip; else set --; fi
+  git push -q "$@" "$remote" "$log:refs/heads/$log_branch"; say "record: $new new entries on $log_branch"
 fi
