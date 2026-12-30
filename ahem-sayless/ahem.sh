@@ -135,35 +135,33 @@ gh api --paginate "repos/$repo/comments?per_page=100" --jq '.[]
 while read -r id sha thumbs url addressed; do
   git cat-file -e "$sha^{commit}" 2>/dev/null || continue
   classify "$sha"
+  # Only what was asked for is tracked. A plain mention is sent and forgotten.
+  [ -s "$tmp/ack" ] || continue
   : > "$tmp/thumbs"
   if [ "$thumbs" -gt 0 ]; then
     gh api --paginate "repos/$repo/comments/$id/reactions?content=%2B1&per_page=100" \
       --jq '.[] | .user.login + " " + .created_at' > "$tmp/thumbs" < /dev/null
   fi
   title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
-  for kind in ack fyi; do
-    sort -fu "$tmp/$kind" > "$tmp/people"
-    while read -r name; do
-      # Only the named person's thumb counts, and only if the comment addressed them.
-      case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
-        *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
-      esac
-      when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
-      case $kind:$when in
-        ack:) state=open ;; fyi:) state=informed ;; *) state=acknowledged ;;
-      esac
-      printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
-      say "$state $name $sha ${when:--} $url" >> "$tmp/now"
-    done < "$tmp/people"
-  done
+  sort -fu "$tmp/ack" > "$tmp/people"
+  while read -r name; do
+    # Only the named person's thumb counts, and only if the comment addressed them.
+    case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
+      *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
+    esac
+    when=$(awk -v n="$name" 'tolower($1) == tolower(n) { print $2; exit }' "$tmp/thumbs")
+    state=open; [ -z "$when" ] || state=acknowledged
+    printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
+    say "$state $name $sha ${when:--} $url" >> "$tmp/now"
+  done < "$tmp/people"
 done < "$tmp/asked"
 
 say; say 'status:'
-if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'nobody has been asked yet'; fi
+if [ -s "$tmp/status" ]; then sort "$tmp/status"; else say 'no acknowledgements asked for'; fi
 if [ -n "${AHEM_STATUS_FILE:-}" ]; then sort "$tmp/status" > "$AHEM_STATUS_FILE"; fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    for state in open acknowledged informed; do
+    for state in open acknowledged; do
       grep -q "^$state	" "$tmp/status" || continue
       say "### $state"; say
       # No @ here: a summary shouldn't look like another request.
@@ -200,8 +198,8 @@ new=0
 while read -r state name sha when url; do
   last=$(awk -v n="$name" -v c="$sha" 'tolower($2) == tolower(n) && $3 == c { s = $1 } END { print s }' "$tmp/last")
   case $last:$state in
-    acknowledged:open | acknowledged:informed) state=withdrawn ;;
-    withdrawn:open | withdrawn:informed) continue ;;
+    acknowledged:open) state=withdrawn ;;
+    withdrawn:open) continue ;;
   esac
   [ "$last" != "$state" ] || continue
   parent=$(git rev-parse -q --verify "$log" || true)
