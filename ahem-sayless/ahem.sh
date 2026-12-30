@@ -58,8 +58,8 @@ lines "${AHEM_REACTIONS:-👍: acknowledged
 👎: declined}" > "$tmp/lines"
 [ -s "$tmp/lines" ] || fail 'reactions is empty'
 while read -r sign meaning rest; do
-  sign=$(plain "$sign")
-  [ -n "$sign" ] || continue
+  given=$sign; sign=$(plain "$sign")
+  if [ -z "$sign" ]; then say "reactions: $given skipped, not on both GitHub and GitLab" >&2; continue; fi
   [ -z "$rest" ] || meaning="$meaning $rest"
   case $meaning in
     open) fail 'reactions: open is what ahem-sayless itself calls a request without a reaction' ;;
@@ -172,7 +172,12 @@ while read -r id sha total url addressed; do
     gh api --paginate "repos/$repo/comments/$id/reactions?per_page=100" \
       --jq '.[] | .user.login + " " + .content' < /dev/null > "$tmp/raw"
     while read -r who what; do
-      what=$(plain "$what"); [ -z "$what" ] || say "$who $what"
+      name=$(plain "$what")
+      if [ -n "$name" ]; then say "$who $name"; fi
+      # Only for the log: why a reaction doesn't show up in the record.
+      if ! grep -qixF "$who" "$tmp/ack"; then say "$(git rev-parse --short "$sha") $what from $who ignored: wasn't asked" >&2
+      elif [ -z "$name" ] || ! grep -q "^$name " "$tmp/reactions"; then say "$(git rev-parse --short "$sha") $what from $who ignored: has no meaning in the map" >&2
+      fi
     done < "$tmp/raw" > "$tmp/came"
   fi
   title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
