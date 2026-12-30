@@ -37,23 +37,35 @@ bad=$(grep -vE '^[a-z][a-z0-9-]* (true|false)$' "$tmp/keys" || true)
 [ -z "$bad" ] || fail "ask-reaction: expected \"Key: true\" or \"Key: false\", got: $bad"
 once ask-reaction "$tmp/keys"
 
-# What a reaction means. Only the eight that GitHub offers, since GitLab has those as well. Stored as "API-NAME MEANING EMOJI".
+# The reactions that GitHub and GitLab have in common: all eight of GitHub's. "GITHUB GITLAB EMOJI"
+common='+1 thumbsup 👍
+-1 thumbsdown 👎
+laugh smile 😄
+hooray tada 🎉
+confused confused 😕
+heart heart ❤️
+rocket rocket 🚀
+eyes eyes 👀'
+# Prints the GitHub name for a reaction written either way, or nothing. GitLab's skin tones count as the plain one.
+plain() {
+  _r=${1%_tone[1-5]}; [ "$_r" != ❤ ] || _r=❤️
+  printf '%s\n' "$common" | awk -v r="$_r" '$1 == r || $2 == r || $3 == r { print $1; exit }'
+}
+emoji() { printf '%s\n' "$common" | awk -v r="$1" '$1 == r { print $3 }'; }
+
+# What a reaction means. Stored as "GITHUB-NAME MEANING EMOJI".
 lines "${AHEM_REACTIONS:-👍: acknowledged
 👎: declined}" > "$tmp/lines"
 [ -s "$tmp/lines" ] || fail 'reactions is empty'
 while read -r sign meaning rest; do
-  case $sign in
-    👍 | +1) sign='+1' emoji=👍 ;; 👎 | -1) sign='-1' emoji=👎 ;; 😄 | laugh) sign=laugh emoji=😄 ;;
-    🎉 | hooray) sign=hooray emoji=🎉 ;; 😕 | confused) sign=confused emoji=😕 ;; ❤️ | ❤ | heart) sign=heart emoji=❤️ ;;
-    🚀 | rocket) sign=rocket emoji=🚀 ;; 👀 | eyes) sign=eyes emoji=👀 ;;
-    *) fail "reactions: GitHub has no $sign; it offers 👍 👎 😄 🎉 😕 ❤️ 🚀 👀" ;;
-  esac
+  sign_in=$sign; sign=$(plain "$sign")
+  [ -n "$sign" ] || fail "reactions: $sign_in isn't available on both GitHub and GitLab; choose from $(printf '%s\n' "$common" | cut -d' ' -f3 | paste -sd ' ' -)"
   [ -z "$rest" ] || meaning="$meaning $rest"
   case $meaning in
     open) fail 'reactions: open is what ahem-sayless itself calls a request without a reaction' ;;
     '' | *[!a-z0-9-]*) fail "reactions: a meaning is one word in lower case, such as acknowledged, got: $meaning" ;;
   esac
-  say "$sign $meaning $emoji"
+  say "$sign $meaning $(emoji "$sign")"
 done < "$tmp/lines" > "$tmp/reactions" || exit 2
 once reactions "$tmp/reactions"
 
@@ -157,7 +169,10 @@ while read -r id sha total url addressed; do
   : > "$tmp/came"
   if [ "$total" -gt 0 ]; then
     gh api --paginate "repos/$repo/comments/$id/reactions?per_page=100" \
-      --jq '.[] | .user.login + " " + .content' > "$tmp/came" < /dev/null
+      --jq '.[] | .user.login + " " + .content' < /dev/null > "$tmp/raw"
+    while read -r who what; do
+      what=$(plain "$what"); [ -z "$what" ] || say "$who $what"
+    done < "$tmp/raw" > "$tmp/came"
   fi
   title=$(git log -1 --format=%s "$sha" | tr -d '`\t')
   sort -fu "$tmp/ack" > "$tmp/people"
