@@ -1,0 +1,32 @@
+name: batch test
+on:
+  push:
+    paths: [.github/workflows/batch-test.yml]
+permissions: {}
+jobs:
+  batch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          api="repos/$GITHUB_REPOSITORY"
+          mk() { echo "$1" >> batch.txt; git add batch.txt; git commit -q -m "$1" ${2:+-m "$2"}; git rev-parse HEAD; }
+          s1=$(mk "T1 commit comment WITH mention")
+          s2=$(mk "T2 commit comment WITHOUT mention")
+          s3=$(mk "T3 line comment WITH mention")
+          s4=$(mk "T4 mention only in the commit message" "Notify: @iilei")
+          s5=$(mk "T5 nothing at all")
+          git push -q origin HEAD:master
+          sleep 15
+          gh api "$api/commits/$s1/comments" -f body="Ahem. @iilei, this is T1." --jq '"T1 " + .html_url'
+          sleep 5
+          gh api "$api/commits/$s2/comments" -f body="This is T2. Nobody is mentioned." --jq '"T2 " + .html_url'
+          sleep 5
+          gh api "$api/commits/$s3/comments" -f body="Ahem. @iilei, this is T3." -f path=batch.txt -F position=1 --jq '"T3 " + .html_url'
