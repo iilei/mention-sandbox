@@ -1,0 +1,115 @@
+#!/bin/sh
+# ahem-sayless: reads trailers such as "Notify: @bob" from new commits on a branch and
+# comments on exactly those commits, so that the people named get a notification.
+# Needs: git, gh, a full checkout. Settings come from AHEM_* variables (see action.yml).
+set -eu
+
+ref=${AHEM_REF:-HEAD}
+lookback=${AHEM_LOOKBACK:-7 days}
+only=${AHEM_ONLY:-}
+ack=${AHEM_ACK:-*-Ack-Request}
+mention=${AHEM_MENTION:-*}
+ignore=${AHEM_IGNORE:-}
+dry_run=${AHEM_DRY_RUN:-true}
+limit=${AHEM_LIMIT:-20}
+bot=${AHEM_BOT:-github-actions[bot]}
+repo=${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to OWNER/REPO}
+marker='<!-- ahem-sayless:v1 -->'
+
+say() { printf '%s\n' "$*"; }
+fail() { printf 'ahem-sayless: %s\n' "$*" >&2; exit 2; }
+
+case $dry_run in true | false) ;; *) fail "dry-run must be true or false, not '$dry_run'" ;; esac
+case $limit in '' | *[!0-9]*) fail "limit must be a number, not '$limit'" ;; esac
+[ "$(git rev-parse --is-shallow-repository)" = false ] || fail 'needs the full history (actions/checkout with fetch-depth: 0)'
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# matches KEY "PATTERN PATTERN": case-insensitive, * allowed
+matches() {
+  _key=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
+  set -f
+  for _p in $(printf %s "$2" | tr '[:upper:]' '[:lower:]'); do
+    # shellcheck disable=SC2254 # the pattern is meant to be one
+    case $_key in $_p) set +f; return 0 ;; esac
+  done
+  set +f
+  return 1
+}
+
+# Prints "KEY NAME" for every whole line "Key: @name" (also "@a, @b"). Unlike git's own parser this also finds
+# trailers in the middle of a message, where squash merges leave them.
+trailers() {
+  git log -1 --format=%B "$1" | tr -d '\r' |
+    sed -nE 's/^([A-Za-z][A-Za-z0-9-]*):[[:space:]]+(@[A-Za-z0-9][A-Za-z0-9-]*([, ]+@[A-Za-z0-9][A-Za-z0-9-]*)*)[[:space:]]*$/\1 \2/p' |
+    while read -r _k _names; do
+      for _n in $(printf %s "$_names" | tr ',' ' '); do say "$_k ${_n#@}"; done
+    done
+}
+
+names() { sort -fu "$1" | sed 's/^/@/' | paste -sd ' ' - | sed 's/ /, /g'; }
+
+if [ -n "$only" ]; then
+  git rev-parse -q --verify "$only^{commit}" > "$tmp/shas" || fail "no such commit: $only"
+else
+  git log --reverse --since="$lookback" --format=%H "$ref" > "$tmp/shas"
+fi
+
+: > "$tmp/seen"
+count=0
+while read -r sha; do
+  short=$(git rev-parse --short "$sha")
+  trailers "$sha" > "$tmp/trailers"
+  [ -s "$tmp/trailers" ] || continue
+
+  # A cherry-pick repeats author, date and message under a new ID.
+  key=$(git log -1 --format='%ae|%at|%B' "$sha" | git hash-object --stdin)
+  if grep -qx "$key" "$tmp/seen"; then say "$short skipped: copy of an earlier commit"; continue; fi
+  say "$key" >> "$tmp/seen"
+
+  : > "$tmp/ack"; : > "$tmp/fyi"
+  while read -r k name; do
+    if matches "$k" "$ignore" || matches "$k" '*-Ack-By'; then continue
+    elif matches "$k" "$ack"; then say "$name" >> "$tmp/ack"
+    elif matches "$k" "$mention"; then say "$name" >> "$tmp/fyi"
+    fi
+  done < "$tmp/trailers"
+  [ -s "$tmp/ack" ] || [ -s "$tmp/fyi" ] || continue
+
+  gh api --paginate "repos/$repo/commits/$sha/comments" --jq '.[] | select(.user.login == "'"$bot"'") | .body' > "$tmp/comments" < /dev/null
+  if grep -qF "$marker" "$tmp/comments"; then say "$short skipped: already asked"; continue; fi
+
+  # Nobody needs to be told about their own commit.
+  author=$(gh api "repos/$repo/commits/$sha" --jq '.author.login // ""' < /dev/null)
+  for f in ack fyi; do
+    if [ -n "$author" ] && grep -qixF "$author" "$tmp/$f"; then
+      say "$short note: @$author is the author and isn't asked"
+      grep -vixF "$author" "$tmp/$f" > "$tmp/x" || true
+      mv "$tmp/x" "$tmp/$f"
+    fi
+  done
+  # Someone who is asked to acknowledge isn't also informed.
+  if [ -s "$tmp/ack" ]; then grep -vixFf "$tmp/ack" "$tmp/fyi" > "$tmp/x" || true; mv "$tmp/x" "$tmp/fyi"; fi
+  [ -s "$tmp/ack" ] || [ -s "$tmp/fyi" ] || continue
+
+  if [ "$count" -ge "$limit" ]; then say "$short postponed: limit of $limit comments per run reached"; continue; fi
+  count=$((count + 1))
+
+  # In a code span, an @name in the title notifies nobody.
+  title=$(git log -1 --format=%s "$sha" | tr -d '`')
+  {
+    say "$marker"
+    say "Ahem. \`$title\`"
+    if [ -s "$tmp/ack" ]; then say; say "$(names "$tmp/ack"), please acknowledge this commit with 👍."; fi
+    if [ -s "$tmp/fyi" ]; then say; say "$(names "$tmp/fyi"), this is for your information. No reply needed."; fi
+  } > "$tmp/body"
+
+  if [ "$dry_run" = true ]; then
+    say "$short would comment:"; sed 's/^/    /' "$tmp/body"
+  else
+    url=$(gh api "repos/$repo/commits/$sha/comments" -f body="$(cat "$tmp/body")" --jq .html_url < /dev/null)
+    say "$short commented: $url"
+  fi
+done < "$tmp/shas"
+say "done: $count comment(s)$([ "$dry_run" = true ] && printf ' (dry run, nothing posted)' || true)"

@@ -1,0 +1,28 @@
+name: ahem-sayless
+description: A polite nudge from your commit trailers. Comments on commits that name someone in a trailer.
+inputs:
+  ref: { description: Branch or commit to scan., default: HEAD }
+  lookback: { description: How far back to look., default: 7 days }
+  only: { description: Look at this one commit only., default: "" }
+  ack: { description: "Trailer keys that ask for a thumbs up (space-separated, * allowed).", default: "*-Ack-Request" }
+  mention: { description: Trailer keys that only inform., default: "*" }
+  ignore: { description: Trailer keys to leave alone., default: "" }
+  limit: { description: Most comments per run., default: "20" }
+  dry-run: { description: Print the comments instead of posting them., default: "false" }
+  token: { description: Needs contents write., default: "${{ github.token }}" }
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        AHEM_REF: ${{ inputs.ref }}
+        AHEM_LOOKBACK: ${{ inputs.lookback }}
+        AHEM_ONLY: ${{ inputs.only }}
+        AHEM_ACK: ${{ inputs.ack }}
+        AHEM_MENTION: ${{ inputs.mention }}
+        AHEM_IGNORE: ${{ inputs.ignore }}
+        AHEM_LIMIT: ${{ inputs.limit }}
+        AHEM_DRY_RUN: ${{ inputs.dry-run }}
+        AHEM_SCRIPT: ${{ github.action_path }}/ahem.sh
+      run: sh "$AHEM_SCRIPT"
