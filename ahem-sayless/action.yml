@@ -13,7 +13,8 @@ inputs:
       Sec-Ack-Request: true
   reactions:
     description: |
-      What a reaction means, one "emoji: meaning" per line. Other reactions are ignored.
+      What a reaction means, one "emoji: meaning" per line. If someone gives
+      several, the one listed first counts. Other reactions are ignored.
     default: |
       👍: acknowledged
       👎: declined

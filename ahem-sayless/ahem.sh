@@ -37,7 +37,7 @@ bad=$(grep -vE '^[a-z][a-z0-9-]* (true|false)$' "$tmp/keys" || true)
 [ -z "$bad" ] || fail "ask-reaction: expected \"Key: true\" or \"Key: false\", got: $bad"
 once ask-reaction "$tmp/keys"
 
-# What a reaction means. Stored as "API-NAME MEANING EMOJI".
+# What a reaction means. Only the eight that GitHub offers, since GitLab has those as well. Stored as "API-NAME MEANING EMOJI".
 lines "${AHEM_REACTIONS:-👍: acknowledged
 👎: declined}" > "$tmp/lines"
 [ -s "$tmp/lines" ] || fail 'reactions is empty'
@@ -166,9 +166,11 @@ while read -r id sha total url addressed; do
     case ",$(printf %s "$addressed" | tr '[:upper:]' '[:lower:]')," in
       *",$(printf %s "$name" | tr '[:upper:]' '[:lower:]'),"*) ;; *) continue ;;
     esac
-    # Their latest reaction with a meaning decides, so taking it back falls back to the one before.
-    answer=$(awk -v n="$name" 'NR == FNR { m[$1] = $2; next }
-      tolower($1) == tolower(n) && ($2 in m) && $3 >= t { t = $3; a = m[$2] " " $3 } END { print a }' "$tmp/reactions" "$tmp/came")
+    # With several reactions, the one listed first in the map decides. Their order in time can't, because GitLab
+    # doesn't say when a reaction was given.
+    answer=$(awk -v n="$name" 'NR == FNR { m[$1] = $2; p[$1] = NR; next }
+      tolower($1) == tolower(n) && ($2 in m) && (!b || p[$2] < b) { b = p[$2]; a = m[$2] " " $3 }
+      END { print a }' "$tmp/reactions" "$tmp/came")
     state=${answer%% *}; when=${answer#* }; state=${state:-open}
     printf '%s\t%s\t%s\t%s\t%s\n' "$state" "$name" "$(git rev-parse --short "$sha")" "${when:--}" "$title" >> "$tmp/status"
     say "$state $name $sha ${when:--} $url" >> "$tmp/now"
